@@ -1,0 +1,200 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Bakım Takip</title>
+<style>
+:root{--bg:#f4f4f5;--card:#fff;--fg:#18181b;--mut:#63636b;--line:#dcdce0;--red:#b91c1c}
+@media(prefers-color-scheme:dark){:root{--bg:#111113;--card:#1b1b1f;--fg:#f1f1f3;--mut:#a0a0a8;--line:#313137;--red:#f87171;color-scheme:dark}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.45 system-ui,sans-serif}
+header{background:#111;color:#fff;border-bottom:4px solid #b91c1c;padding:12px 16px}
+main{max-width:640px;margin:auto;padding:12px 16px}
+section,.card{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:12px;margin-bottom:12px;overflow-wrap:anywhere}
+input,textarea,button{font:inherit;color:inherit;background:var(--card);border:1px solid var(--line);border-radius:6px;padding:10px;width:100%}
+button{cursor:pointer}
+.main{background:#b91c1c;border-color:#b91c1c;color:#fff}
+form{display:grid;gap:8px}
+label{font-size:14px;color:var(--mut);display:grid;gap:3px}
+nav{display:flex;gap:6px;margin-bottom:12px}
+.row{display:block;text-align:left;margin-bottom:6px}
+.late{color:var(--red);font-weight:600}
+small{display:block;color:var(--mut)}
+p{margin:6px 0;white-space:pre-wrap}
+h2,h3{margin:8px 0}
+</style>
+</head>
+<body>
+<header id="head"><strong>Bakım Takip</strong></header>
+<main>
+<p id="msg" class="late" role="alert"></p>
+<div id="nav"></div><div id="open"></div><div id="view"></div>
+</main>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.120.0/dist/umd/supabase.js"></script>
+<script>
+// KURULUM: Supabase projenizin adresi ve "publishable" (anon) anahtarı.
+// "secret" / "service_role" anahtarını buraya ASLA yazmayın.
+const SUPABASE_URL='https://tynuzohqugdgzukluiqh.supabase.co';
+const SUPABASE_KEY='sb_publishable_FdXNppLfSB303veHA9LxqA_bcZREfhn';
+const $=id=>document.getElementById(id);
+let sb, me=null, machines=[], openList=[], view={name:'machines'}, timer;
+function el(tag,text,cls){const e=document.createElement(tag);if(text)e.textContent=text;if(cls)e.className=cls;return e}
+const say=t=>{$('msg').textContent=t||''};
+const today=()=>new Date().toLocaleDateString('sv-SE');
+const day=s=>s?s.slice(0,10).split('-').reverse().join('.'):'';
+const stamp=s=>s?new Date(s).toLocaleString('tr-TR',{dateStyle:'short',timeStyle:'short'}):'';
+const mins=(a,b)=>Math.max(0,Math.round((new Date(b)-new Date(a))/60000));
+const mName=id=>(machines.find(m=>m.id===id)||{}).name||'?';
+const tech=()=>me.role!=='operator', boss=()=>me.role==='yonetici';
+async function q(p){const {data,error}=await p;if(error){say(error.message);throw error}return data}
+function button(text,fn,cls){
+  const b=el('button',text,cls);b.type='button';
+  b.onclick=async()=>{b.disabled=true;say();try{await fn(b)}catch(e){say(e.message)}b.disabled=false};return b;
+}
+function form(fields,label,fn){
+  const f=el('form');
+  fields.forEach(([name,text,type,value,optional])=>{
+    const l=el('label',text),i=el(type==='area'?'textarea':'input');
+    i.name=name;if(type&&type!=='area')i.type=type;if(value)i.value=value;i.required=!optional;l.append(i);f.append(l);
+  });
+  const b=el('button',label,'main');f.append(b);
+  f.onsubmit=async e=>{e.preventDefault();b.disabled=true;say();try{await fn(Object.fromEntries(new FormData(f)))}catch(x){say(x.message)}b.disabled=false};
+  return f;
+}
+function card(...kids){const c=el('div','','card');c.append(...kids);return c}
+
+async function start(){
+  if(!SUPABASE_URL||!SUPABASE_KEY){say('Kurulum eksik: dosyanın içine Supabase adresi ve anahtarı yazılmalı.');return}
+  if(!window.supabase){say('Bağlantı kurulamadı. İnterneti kontrol edip sayfayı yenileyin.');return}
+  sb=window.supabase.createClient(SUPABASE_URL,SUPABASE_KEY);
+  const {data}=await sb.auth.getSession();
+  data.session?enter(data.session.user):login();
+}
+// "Ahmet Yılmaz" -> ahmet.yilmaz@bakim.local (içinde @ varsa olduğu gibi kullanılır)
+function toEmail(name){
+  const n=name.trim();if(n.includes('@'))return n;
+  return n.toLocaleLowerCase('tr').replace(/ı/g,'i').normalize('NFD').replace(/[\u0300-\u036f]/g,'')
+    .split(/[^a-z0-9]+/).filter(Boolean).join('.')+'@bakim.local';
+}
+function login(){
+  $('nav').replaceChildren();$('open').replaceChildren();
+  $('view').replaceChildren(card(form([['name','Ad Soyad'],['password','Şifre','password']],'Giriş yap',async v=>{
+    const d=await q(sb.auth.signInWithPassword({email:toEmail(v.name),password:v.password}));await enter(d.user);
+  })));
+}
+async function enter(user){
+  me=await q(sb.from('profiles').select('*').eq('id',user.id).maybeSingle());
+  if(!me){await sb.auth.signOut();say('Hesabınız henüz bir fabrikaya bağlanmamış.');return login()}
+  const f=await q(sb.from('factories').select('name').single());
+  const role={operator:'Operatör',tekniker:'Tekniker',yonetici:'Yönetici'}[me.role];
+  $('head').replaceChildren(el('strong',f.name),el('small',me.full_name+' · '+role));
+  await show({name:'machines'});
+  timer=setInterval(()=>loadOpen().catch(()=>say('Bağlantı yok, liste güncel olmayabilir.')),15000);
+}
+let known=null;
+async function loadOpen(){
+  openList=await q(sb.from('records').select('*').eq('type','ariza').is('ended_at',null).order('reported_at'));
+  const ids=openList.map(r=>r.id);
+  if(known&&tech()&&ids.some(i=>!known.includes(i))&&navigator.vibrate)navigator.vibrate([300,100,300]);
+  known=ids;
+  const o=$('open');o.replaceChildren();
+  openList.forEach(r=>o.append(button('AÇIK ARIZA: '+mName(r.machine_id)+' · '+(r.started_at?r.tech+' ilgileniyor':'bekliyor')+' · '+mins(r.reported_at,Date.now())+' dk',()=>show({name:'machine',id:r.machine_id}),'row late')));
+}
+async function show(v){
+  view=v;say();
+  machines=await q(sb.from('machines').select('*').order('name'));
+  await loadOpen();
+  const nav=el('nav');
+  nav.append(button('Makineler',()=>show({name:'machines'})));
+  if(boss())nav.append(button('Rapor',()=>show({name:'report'})));
+  nav.append(button('Çıkış',async()=>{clearInterval(timer);known=null;me=null;await sb.auth.signOut();$('head').replaceChildren(el('strong','Bakım Takip'));login()}));
+  $('nav').replaceChildren(nav);
+  const out=$('view');
+  if(v.name==='report')return report(out);
+  if(v.name==='machine')return machine(out,v.id);
+  out.replaceChildren();
+  if(boss())out.append(card(form([['name','Yeni makine adı']],'Makine ekle',async x=>{
+    await q(sb.from('machines').insert({factory_id:me.factory_id,name:x.name.trim()}));await show(v);
+  })));
+  if(!machines.length)out.append(el('p','Henüz makine yok. Yönetici hesabıyla ekleyin.'));
+  machines.forEach(m=>out.append(button(m.name,()=>show({name:'machine',id:m.id}),'row')));
+}
+function faultCard(r,again){
+  const c=card(el('strong','Açık arıza: '+r.problem,'late'),el('small','Bildirim: '+stamp(r.reported_at)+' · '+r.reported_by));
+  if(r.started_at)c.append(el('p',r.tech+' '+mins(r.reported_at,r.started_at)+' dakikada müdahaleye başladı'));
+  if(!tech())return c;
+  if(!r.started_at)c.append(button('Müdahaleye başladım',async()=>{await q(sb.rpc('mudahale_basla',{p_id:r.id}));await again()},'main'));
+  else if(r.tech_id===me.id||boss())c.append(form([['p_fault','Arıza neydi?'],['p_cause','Neden oldu?'],['p_note','Ne yapıldı?','area']],'Müdahaleyi bitir',async v=>{
+    await q(sb.rpc('mudahale_bitir',{p_id:r.id,...v}));await again();
+  }));
+  return c;
+}
+async function machine(out,id){
+  const m=machines.find(x=>x.id===id);if(!m)return show({name:'machines'});
+  const rec=await q(sb.from('records').select('*').eq('machine_id',id).order('date',{ascending:false}).order('reported_at',{ascending:false,nullsFirst:false}).limit(200));
+  const again=()=>show({name:'machine',id});
+  out.replaceChildren(el('h2',m.name));
+  const next=(rec.find(r=>r.type==='bakim'&&r.next_date)||{}).next_date;
+  if(next)out.append(el('p','Sonraki bakım: '+day(next),next<today()?'late':''));
+  openList.filter(r=>r.machine_id===id).forEach(r=>out.append(faultCard(r,again)));
+  out.append(card(form([['p','Arıza bildir: makinede ne oldu?','area']],'Arıza bildir',async v=>{
+    await q(sb.rpc('ariza_bildir',{p_machine:id,p_problem:v.p}));await again();
+  })));
+  if(tech())out.append(card(el('h3','Bakım kaydı'),form([['p_date','Tarih','date',today()],['p_note','Ne yapıldı?','area'],['p_next','Sonraki bakım','date','',true]],'Kaydet',async v=>{
+    await q(sb.rpc('bakim_ekle',{p_machine:id,...v,p_next:v.p_next||null}));await again();
+  })));
+  out.append(el('h3','Geçmiş'));
+  rec.filter(r=>r.type==='bakim'||r.ended_at).forEach(r=>{
+    const c=card(el('strong',day(r.date)+' · '+(r.type==='ariza'?'Arıza':'Bakım')));
+    if(r.type==='ariza')c.append(el('p','Bildirilen: '+r.problem+'\nArıza: '+r.fault+'\nNeden: '+r.cause),
+      el('p','Bildirim '+stamp(r.reported_at)+'\nBaşlama '+stamp(r.started_at)+'\nBitiş '+stamp(r.ended_at)+'\nGidiş '+mins(r.reported_at,r.started_at)+' dk · Müdahale '+mins(r.started_at,r.ended_at)+' dk'));
+    c.append(el('p',r.note),el('small','Yapan: '+r.tech));
+    if(boss())c.append(button('Kaydı sil',async b=>{
+      if(b.dataset.ok){await q(sb.from('records').delete().eq('id',r.id));await again()}
+      else{b.dataset.ok=1;b.textContent='Emin misiniz? Tekrar basın'}
+    }));
+    out.append(c);
+  });
+}
+async function report(out){
+  const month=view.month||today().slice(0,7);
+  const [y,mo]=month.split('-').map(Number);
+  const from=new Date(y,mo-1,1).toISOString(), to=new Date(y,mo,1).toISOString();
+  let rows=[];
+  for(let i=0;;i+=1000){
+    const page=await q(sb.from('records').select('*').eq('type','ariza').gte('reported_at',from).lt('reported_at',to).order('reported_at').order('id').range(i,i+999));
+    rows=rows.concat(page);if(page.length<1000)break;
+  }
+  const done=rows.filter(r=>r.ended_at), started=rows.filter(r=>r.started_at);
+  const sum=(a,f)=>a.reduce((t,r)=>t+f(r),0);
+  const avg=(a,f)=>a.length?Math.round(sum(a,f)/a.length)+' dk':'-';
+  const group=(a,key)=>{const g={};a.forEach(r=>{const k=key(r);g[k]=g[k]||[];g[k].push(r)});return Object.entries(g).sort((x,y)=>y[1].length-x[1].length)};
+  out.replaceChildren(card(form([['m','Ay','month',month]],'Raporu göster',async v=>show({name:'report',month:v.m}))));
+  out.append(card(el('h3','Özet'),
+    el('p','Arıza sayısı: '+rows.length+' (kapanan: '+done.length+')'),
+    el('p','Toplam duruş: '+sum(done,r=>mins(r.reported_at,r.ended_at))+' dk'),
+    el('p','Ortalama gidiş süresi: '+avg(started,r=>mins(r.reported_at,r.started_at))),
+    el('p','Ortalama müdahale süresi: '+avg(done,r=>mins(r.started_at,r.ended_at)))));
+  const byM=card(el('h3','En çok arıza veren makineler'));
+  group(rows,r=>mName(r.machine_id)).slice(0,10).forEach(([k,a])=>byM.append(el('p',k+': '+a.length+' arıza, '+sum(a.filter(r=>r.ended_at),r=>mins(r.reported_at,r.ended_at))+' dk duruş')));
+  const byC=card(el('h3','Tekrar eden nedenler'));
+  const rep=group(done,r=>mName(r.machine_id)+' · '+r.cause.trim().toLocaleLowerCase('tr')).filter(([,a])=>a.length>1);
+  rep.forEach(([k,a])=>byC.append(el('p',k+': '+a.length+' kez')));
+  if(!rep.length)byC.append(el('p','Bu ay aynı makinede aynı nedenle tekrar yok.'));
+  out.append(byM,byC,button('Excel için indir (CSV)',()=>csv(rows,month),'main'));
+}
+function csv(rows,month){
+  // = + - @ ile başlayan metinler Excel'de formül sayılmasın.
+  const cell=v=>{let s=String(v??'');if(/^[=+\-@\t\r]/.test(s))s="'"+s;return '"'+s.replace(/"/g,'""')+'"'};
+  const lines=[['Makine','Bildirim','Başlama','Bitiş','Gidiş dk','Müdahale dk','Duruş dk','Bildirilen','Arıza','Neden','Yapılan','Bildiren','Tekniker']]
+    .concat(rows.map(r=>[mName(r.machine_id),stamp(r.reported_at),stamp(r.started_at),stamp(r.ended_at),
+      r.started_at?mins(r.reported_at,r.started_at):'',r.ended_at?mins(r.started_at,r.ended_at):'',r.ended_at?mins(r.reported_at,r.ended_at):'',
+      r.problem,r.fault,r.cause,r.note,r.reported_by,r.tech]));
+  const a=el('a');a.href=URL.createObjectURL(new Blob(['\ufeff'+lines.map(l=>l.map(cell).join(';')).join('\r\n')],{type:'text/csv'}));
+  a.download='bakim-raporu-'+month+'.csv';a.click();
+}
+start();
+</script>
+</body>
+</html>
